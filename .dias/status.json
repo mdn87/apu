@@ -11,10 +11,10 @@
   "assessedAt": "2026-10-31T02:29:30.000Z",
   "confidence": "reported",
   "currentMilestone": "Native Claude continuation qualification: released as 0.11.0 and installed; recovery attestation, live Desktop and other-OS checks and effort measurement remain.",
-  "remainingSummary": "At 00:00 Eastern Nov 21, verify Friday's 03:15 Dias audit and what reached Taskmaster. Native continuation delivery was proven on a controlled Windows turn. Real recovery, Desktop and other-OS checks, effort measurement and two monitoring windows remain open.",
+  "remainingSummary": "Native continuation delivery was proven on a controlled Windows turn. Real recovery, Desktop and other-OS checks, effort measurement and two monitoring windows remain open.",
   "source": {
     "label": "Native continuation record, 0.11.0 release and Oct 30 status view for the score. Nov 20 commissioning receipt and confirmed midnight schedule for the pilot.",
     "updatedAt": "2026-11-20"
   },
-  "nextChipId": "apu:nightly-midnight-check"
+  "nextChipId": "apu:nightly-pilot-evaluation"
 }
