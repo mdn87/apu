@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Detect user-verification handoffs in Codex and Claude sessions and operator
+  reports. Distinguish affirmative physical/access/subjective barriers from
+  routine testing topics.
+- Version `wtf` and `ezpz` recovery guidance to require agent-owned validation
+  across CLI, API, data, artifact and UI tasks, without making human acceptance
+  a default gate. Preserve legacy prompt hashes and existing authorization.
+
 ## 0.12.0 — 2026-11-20
 
 - Add an opt-in nightly review of completed Dias turns in Claude Code and Codex.
