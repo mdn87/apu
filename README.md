@@ -162,7 +162,7 @@ explicit network activity:
 
 ```console
 apu refresh guidance --profile profile.toml --output guidance-refresh.json
-apu refresh models --profile profile.toml --output model-refresh.json
+python scripts/refresh_models_with_glas.py --profile profile.toml --output model-refresh.json
 apu system audit --profile profile.toml --json system-inventory.json
 ```
 
@@ -178,8 +178,13 @@ apu guidance diff BEFORE_BASELINE AFTER_BASELINE
 
 Model refresh observes installed CLI versions and configured selectors
 offline, then resolves them only against fixed official provider listing
-endpoints. Provider credentials are read at request time from the process
-environment and are never persisted. Exact published model IDs can resolve
+endpoints. For an authenticated refresh, create an ignored
+`config/glas.models.local.json` manifest mapping BWS provider secrets to
+`OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Set `GLAS_PYTHON` to a Python installation with GLAS and
+its Bitwarden dependencies; set `GLAS_ROOT` if GLAS is run from a source
+checkout, and `GLAS_HOME` to the selected native-store profile's inventory.
+The wrapper removes inherited provider keys before the GLAS launch. An
+offline-only operation does not need GLAS. Exact published model IDs can resolve
 directly; aliases and omitted defaults remain visibly unverified unless the
 authoritative listing supplies their mapping. Failed refreshes preserve the
 matching last-known identity as stale rather than presenting it as current.
@@ -607,6 +612,60 @@ recording, outcome appends, and evidence appends share an OS lock with pruning.
 Do not run older APU versions or external state writers concurrently with apply.
 Referenced reports and provider logs are preserved. Pruning is an explicit
 operation; audits and the watcher never delete history automatically.
+
+## Nightly review of manual test handoffs
+
+The Dias pilot looks for a completed Claude Code or Codex turn that hands a
+concrete test or build command back to the operator. A candidate needs a
+verified source, an applicable request and evidence of local command access.
+The audit records uncertainty when the evidence is incomplete. It checks up to
+20 sessions and 256 MiB across the last seven days.
+
+It also looks for a soak hold: a final message that holds back a deploy, merge
+or push for a soak, burn-in or N-hour run, or asks the operator whether to go
+ahead because the step would restart one. A soak is rarely the right gate for a
+product still being built. A hold is a candidate only when the operator didn't
+ask for the soak, didn't tell the agent to wait or not ship, and a shell
+command succeeded in the same turn, which shows the agent could have shipped. A hold that mentions production or customers is recorded
+as uncertain, since a soak can suit a shipped product. Soak holds reach the
+morning report as manual handoffs. `show` names the handoff (`test-command` or
+`soak-hold`) and, for a soak hold, quotes the sentences that held the work.
+
+```console
+apu behavior review run --cwd ABSOLUTE_DIAS_DIRECTORY
+apu behavior review status
+apu behavior review show REF
+apu behavior review label REF useful
+apu behavior review evaluate
+```
+
+Use the reference from the morning report or local status. `show` checks the
+original completion record again. Labels can be `useful`, `dismissed` or
+`unsure`. They measure the value of the reminder. Policy outcomes and recovery
+attestations still use their existing commands.
+
+On a Windows workstation set to Eastern time, register the daily 03:15 task
+from PowerShell. Supply the Python executable from the installed APU
+environment. The optional ledger path lets `evaluate` count verified reports.
+
+```powershell
+.\ops\windows\Register-NightlyReview.ps1 -Mode Enable -Workspace C:\work\dias -Pythonw C:\tools\apu\Scripts\pythonw.exe -DeliveryLedger C:\reports\apu-deliveries.json
+.\ops\windows\Register-NightlyReview.ps1 -Mode Status
+.\ops\windows\Register-NightlyReview.ps1 -Mode Disable
+```
+
+The task catches up when the workstation becomes available and retries a failed
+run once. APU stores the private lookup table and the transferable
+`summary.json` under `APU_HOME/behavior/review`. Only the latter goes to
+Taskmaster. A missed run, failed audit or coverage gap can appear in the report.
+A healthy audit with no new action stays quiet.
+
+After 14 calendar nights or ten useful/dismissed ratings, `evaluate` reports
+coverage, verified deliveries and ratings. It gives a usefulness rate with at
+least five decisive ratings. Record the operator's decision with
+`apu behavior review evaluate --decision continue|narrow|stop`. A useful
+example can be attached with `--useful-ref REF`. Disable the scheduled task
+and the Taskmaster collector opt-in when ending the pilot.
 
 ## Orca behavior evidence boundary
 
