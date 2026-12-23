@@ -150,9 +150,38 @@ def test_import_is_canonical_and_content_minimized() -> None:
     }
 
 
+@pytest.mark.parametrize("tier", [0, 1, 2, 3, 4])
+def test_current_receipt_authenticates_both_routes_and_preserves_hooks(tier: int) -> None:
+    receipt = _receipt(tier=tier)
+    receipt.update(autowork_route="claude:worker", seat="implementation")
+    receipt.pop("receipt_sha256")
+    hooks = ["hook.change-budget", "hook.behavior-diagnostics"][:max(0, tier - 2)]
+    receipt["applied_artifacts"] = [
+        {"id": name, "kind": "hook", "content_sha256": HASH_C} for name in hooks
+    ]
+    receipt["receipt_sha256"] = sha256_json(receipt)
+    evidence = import_behavior_evaluation_evidence(receipt, _evaluation()).to_dict()
+    validate_behavior_evaluation_evidence(evidence)
+    schema = json.loads((ROOT / "schemas/behavior-evaluation-evidence.schema.json").read_text())
+    jsonschema.Draft202012Validator(schema).validate(evidence)
+    assert evidence["identity"]["adaptation_tier"] == tier
+    assert evidence["identity"]["route"] == "claude-cli"
+    assert sorted(hooks) == [a["id"] for a in evidence["applied_artifacts"]]
+    assert "claude:worker" not in json.dumps(evidence)
+    receipt["autowork_route"] = "changed"
+    with pytest.raises(BehaviorEvidenceError, match="receipt_sha256"):
+        import_behavior_evaluation_evidence(receipt, _evaluation())
+
+
+@pytest.mark.parametrize("tier", [-1, 5, True, 3.0])
+def test_import_rejects_invalid_tiers(tier) -> None:
+    with pytest.raises(BehaviorEvidenceError, match="tier"):
+        import_behavior_evaluation_evidence(_receipt(tier=tier), _evaluation())
+
+
 @pytest.mark.parametrize("tier", [3, 4])
-def test_import_rejects_reserved_tiers(tier: int) -> None:
-    with pytest.raises(BehaviorEvidenceError, match="tiers 0 through 2"):
+def test_guarded_tiers_require_current_receipt(tier: int) -> None:
+    with pytest.raises(BehaviorEvidenceError, match="autowork_route"):
         import_behavior_evaluation_evidence(_receipt(tier=tier), _evaluation())
 
 

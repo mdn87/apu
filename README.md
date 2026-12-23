@@ -671,10 +671,17 @@ and the Taskmaster collector opt-in when ending the pilot.
 
 APU can consume a version-1 `lugos.autowork.behavior-delegation-receipt` as
 redacted evaluation evidence. The importer verifies the receipt's canonical
-hash, accepts only the implemented adaptation tiers 0–2, and retains identity,
+hash, accepts adaptation tiers 0–4, and retains identity,
 registry revision, applied-artifact hashes, safe telemetry, and structured
 evaluation results. It rejects raw prompts, responses, reasoning, environment
 content, credentials, unknown fields, and credential-shaped strings.
+
+Current receipts distinguish the Autowork model route from the Orca harness
+route. Both contribute to the receipt hash. The evidence keeps the Orca
+route and the source hash. Earlier receipts without `autowork_route` remain
+readable for tiers 0–2. Guarded and diagnostic receipts require both routes.
+Applied hook hashes describe what ran. Importing a receipt grants no authority
+to run a hook or approve a held change.
 
 APU can then construct a content-addressed
 `lugos.apu.lugos-orca.behavior-registry-candidate-patch`. Every proposal names
