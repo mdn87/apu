@@ -17,6 +17,7 @@ CANDIDATE_PATCH_KIND = (
     "lugos.apu.lugos-orca.behavior-registry-candidate-patch"
 )
 SOURCE_RECEIPT_KIND = "lugos.autowork.behavior-delegation-receipt"
+_BEHAVIOR_TIERS = frozenset(range(5))
 
 _HASH = re.compile(r"^[0-9a-f]{64}$")
 _COMMIT = re.compile(r"^[0-9a-f]{7,64}$")
@@ -212,6 +213,11 @@ def _validate_receipt(value: Any) -> dict[str, Any]:
         "telemetry",
         "receipt_sha256",
     }
+    # Early v1 receipts predate the separate Autowork route. Authenticate the
+    # exact original shape, including both routes when supplied.
+    if "autowork_route" in receipt:
+        fields.add("autowork_route")
+        _identifier(receipt["autowork_route"], "receipt.autowork_route")
     _exact(receipt, fields, "receipt")
     _reject_private_content(receipt, "receipt")
     if receipt["schema_version"] != 1 or receipt["kind"] != SOURCE_RECEIPT_KIND:
@@ -219,8 +225,10 @@ def _validate_receipt(value: Any) -> dict[str, Any]:
     if receipt["registry_schema_version"] != 1:
         raise BehaviorEvidenceError("receipt registry_schema_version is unsupported")
     tier = receipt["adaptation_tier"]
-    if type(tier) is not int or tier not in {0, 1, 2}:
-        raise BehaviorEvidenceError("APU v1 imports only adaptation tiers 0 through 2")
+    if type(tier) is not int or tier not in _BEHAVIOR_TIERS:
+        raise BehaviorEvidenceError("receipt adaptation_tier is unsupported")
+    if tier >= 3 and "autowork_route" not in receipt:
+        raise BehaviorEvidenceError("guarded receipt requires autowork_route")
     result = dict(receipt)
     for name in (
         "run_id",
@@ -464,7 +472,7 @@ def _validate_evidence_mapping(value: Any) -> dict[str, Any]:
         _source_string(
             identity[name], f"behavior evidence.identity.{name}", nullable=True
         )
-    if type(identity["adaptation_tier"]) is not int or identity["adaptation_tier"] not in {0, 1, 2}:
+    if type(identity["adaptation_tier"]) is not int or identity["adaptation_tier"] not in _BEHAVIOR_TIERS:
         raise BehaviorEvidenceError("behavior evidence adaptation_tier is unsupported")
     _validate_revision(evidence["registry_revision"], "behavior evidence.registry_revision")
     artifacts = _validate_artifacts(evidence["applied_artifacts"], "behavior evidence.applied_artifacts")

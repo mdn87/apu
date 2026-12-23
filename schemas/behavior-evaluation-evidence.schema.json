@@ -44,7 +44,7 @@
         "thinking_level_requested": {"$ref": "#/$defs/nullableName"},
         "route": {"$ref": "#/$defs/sourceName"},
         "seat": {"$ref": "#/$defs/sourceName"},
-        "adaptation_tier": {"type": "integer", "enum": [0, 1, 2]}
+        "adaptation_tier": {"type": "integer", "enum": [0, 1, 2, 3, 4]}
       }
     },
     "registry_revision": {"$ref": "#/$defs/revision"},
