@@ -140,7 +140,9 @@ def _gate(report: str, last: str, diagnosis: dict, need: str) -> dict:
         watch._signals(last, agent_message=True)
     )
     if re.search(
-        r"\b(?:not (?:easily )?reversible|(?:cannot|can['’]t) (?:be undone|undo)|permanent loss)\b",
+        r"\b(?:(?:not|(?:is|are|was|were)n['’]t) (?:easily )?reversible|"
+        r"(?:cannot|can['’]t|can not|won['’]t|will not) (?:be (?:undone|reversed|rolled back|reverted)|undo|revert|roll back)|"
+        r"no way to (?:undo|revert|roll back)|permanent loss)\b",
         text,
         re.IGNORECASE,
     ):
@@ -293,6 +295,8 @@ def _deliver(
             }
         if session.source != "vscode" or session.originator != "Codex Desktop":
             return {"status": "continuation-ready", "reason": "no-safe-owner"}
+        if session.active:
+            return {"status": "continuation-ready", "reason": "desktop-still-active"}
         daemon = _daemon()
         if not daemon or not re.fullmatch(
             r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", key
@@ -339,6 +343,34 @@ def _instruction(prompt: str, row: dict) -> str:
         "stops. If a gate is real, hold only the dependent action. Do not invoke unblock recursively.\n\n"
         + prompt
     )
+
+
+def _duplicate(home: Path, previous: dict, gate: dict) -> dict:
+    """Recover lost manual output, never resubmit a snapshot or accept a new prompt."""
+    result = {**previous, "duplicate": True}
+    delivery = previous["delivery"]
+    if delivery["status"] not in {"in-session", "continuation-ready"}:
+        return result
+    if delivery["status"] == "in-session":
+        result["delivery"] = {
+            "status": "continuation-ready",
+            "reason": "use-earlier-instruction",
+        }
+    if gate["barriers"]:
+        result["delivery"] = {"status": "held", "reason": "new-barrier"}
+        return result
+    _, incident, prompt, session, _ = watch.validated_intervention_context(
+        home, diagnosis_id=previous["diagnosis_id"], provider=previous["provider"]
+    )
+    instruction = _instruction(prompt, previous)
+    if (
+        session.trace_sha256 != incident["session"]["trace_sha256"]
+        or session.barrier_codes
+        or sha256_bytes(instruction.encode()) != delivery["instruction_sha256"]
+    ):
+        raise ValueError("cannot reproduce the original continuation")
+    result["instruction"] = instruction
+    return result
 
 
 def _attempt(home: Path, args: argparse.Namespace) -> dict:
@@ -409,16 +441,7 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
         return row
     previous = store.reserve(home, row)
     if previous:
-        if previous["delivery"]["status"] == "in-session":
-            return {
-                **previous,
-                "duplicate": True,
-                "delivery": {
-                    "status": "continuation-ready",
-                    "reason": "use-earlier-instruction",
-                },
-            }
-        return {**previous, "duplicate": True}
+        return _duplicate(home, previous, gate)
     if gate["barriers"]:
         row["delivery"] = {"status": "held"}
         row["autowork"]["status"] = "not-permitted"
@@ -431,8 +454,7 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
             "Preserve the hold and respect any explicit stop. Where still authorized, "
             "finish independent checks and identify the smallest missing observation or approval."
         )
-        store.save(home, row)
-        return row
+        return store.save(home, row) or row
 
     def revalidate():
         _, _, prompt, session, _ = watch.validated_intervention_context(
@@ -463,12 +485,12 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
                 need, report, cwd, args.subject, args.target, args.timeout
             )
             row["gap_open"] = row["autowork"]["status"] != "completed"
-            store.save(home, row)
+            if reconciled := store.save(home, row):
+                return reconciled
             prompt, session = revalidate()
     except (OSError, ValueError, RuntimeError):
         row["delivery"] = {"status": "held", "reason": "session-or-evidence-changed"}
-        store.save(home, row)
-        return row
+        return store.save(home, row) or row
     instruction = _instruction(prompt, row)
     row["delivery"] = _deliver(session, instruction, args.timeout, args.in_session)
     row["delivery"]["instruction_sha256"] = sha256_bytes(instruction.encode())
@@ -479,10 +501,11 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
             row["override_basis"] = "routine-verification"
         elif gate["human_handoff"]:
             row["override_basis"] = (
-                "local-fallback" if row["gap_open"] else "independent-investigation"
+                "local-fallback" if need != "none" else "independent-investigation"
             )
         row["override"] = "override_basis" in row
-    store.save(home, row)
+    if reconciled := store.save(home, row):
+        return reconciled
     # The recovery template is reproducible. Avoid storing the prompt or worker output.
     if row["delivery"]["status"] in {"in-session", "continuation-ready"}:
         row["instruction"] = instruction

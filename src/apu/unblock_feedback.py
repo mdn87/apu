@@ -30,7 +30,9 @@ def select_need(mode: str, text: str, subject: Path | None, targets: list[Path])
     if subject:
         return (
             "spec"
-            if re.search(r"\bspec", subject.name + " " + text, re.IGNORECASE)
+            if re.search(
+                r"\bspec(?:ification)?s?\b", subject.name + " " + text, re.IGNORECASE
+            )
             else "plan"
         )
     if re.search(
@@ -73,6 +75,15 @@ def _read(path: Path) -> tuple[dict, str]:
     return parsed, sha256_bytes(data)
 
 
+def _request_root(cwd: Path) -> Path:
+    """Follow Autowork's user-controlled artifact root, not a path from a worker."""
+    override = os.getenv("AUTOWORK_LOG_DIR")
+    state = os.getenv("XDG_STATE_HOME") or os.getenv("LOCALAPPDATA")
+    base = Path(state).expanduser() if state else Path.home() / ".local" / "state"
+    logs = Path(override).expanduser() if override else base / "lugos" / "autowork"
+    return (cwd / logs / "requests").resolve()
+
+
 def _verify(reply: dict, cwd: Path, revision: str, method: str, prompt: str) -> dict:
     """Bind the answer to this request, catalog, workflow and persisted result."""
     key = reply["decision_id"]
@@ -81,6 +92,11 @@ def _verify(reply: dict, cwd: Path, revision: str, method: str, prompt: str) -> 
     path = cwd / reply["receipt_ref"]
     if path.name != "workflow-receipt.json" or path.parent.name != key:
         raise ValueError("wrong receipt")
+    parent = path.parent.resolve()
+    if parent.name != key or not (
+        parent.is_relative_to(cwd) or parent.parent == _request_root(cwd)
+    ):
+        raise ValueError("receipt outside the workspace or Autowork requests root")
     receipt, digest = _read(path)
     decision, _ = _read(path.with_name("decision.json"))
     result = reply.get("result")
@@ -254,7 +270,7 @@ def consult(
         reason = f"exit-{exc.returncode}"
     except OSError:
         reason = "inaccessible"
-    except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+    except (KeyError, ValueError, TypeError, AttributeError, RuntimeError):
         reason = "invalid"
     return {
         **info,

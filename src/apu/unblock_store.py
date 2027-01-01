@@ -42,12 +42,14 @@ def reserve(home: Path, case: dict) -> dict | None:
         return None
 
 
-def save(home: Path, case: dict) -> None:
+def save(home: Path, case: dict) -> dict | None:
     with behavior_lock(home):
         # A manual crash reconciliation may have closed this reservation.
-        if load(home, case["case_id"])["delivery"]["status"] != "reserved":
-            raise RuntimeError("case already reconciled; inspect the original session")
+        current = load(home, case["case_id"])
+        if current["delivery"]["status"] != "reserved":
+            return {**current, "reconciled": True}
         write_json_atomic(_path(home, case["case_id"]), case)
+        return None
 
 
 def annotate(home: Path, key: str, event: str, note: str, result: str | None) -> dict:

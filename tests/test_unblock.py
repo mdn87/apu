@@ -121,6 +121,12 @@ def test_active_agent_gets_actionable_continuation_and_persistent_register(
         "This change is not reversible.",
         "The operation cannot be undone.",
         "This can't be undone.",
+        "Please verify, this isn't reversible.",
+        "This cannot be reverted.",
+        "There's no way to roll back.",
+        "This won't be reversed.",
+        "These actions aren’t reversible.",
+        "This cannot be rolled back.",
     ],
 )
 def test_real_barrier_holds_without_dispatch_or_override(session, reason):
@@ -586,3 +592,55 @@ def test_in_session_duplicate_does_not_claim_another_delivery(session, monkeypat
     again = run("Please test", code=2)
     assert again["duplicate"]
     assert again["delivery"]["reason"] == "use-earlier-instruction"
+    assert "Please test" in again["instruction"]
+
+
+def test_active_desktop_thread_cannot_be_resumed_by_an_outside_caller(
+    session, monkeypatch
+):
+    write, run = session
+    write(active=True)
+    monkeypatch.setattr(unblock, "_daemon", lambda: Path("codex"))
+    case = run("Please test", "--session-id", THREAD, code=2)
+    assert case["delivery"]["reason"] == "desktop-still-active"
+    assert not case["override"]
+    again = run("Another attempt", "--session-id", THREAD, code=2)
+    assert again["duplicate"] and again["instruction"] == case["instruction"]
+    assert "instruction" not in run("Do not proceed", "--session-id", THREAD, code=2)
+
+
+def test_unclassified_handoff_has_no_consultation(session, monkeypatch):
+    write, run = session
+    write("Can you look into this?", active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    case = run("Waiting for the user to investigate")
+    assert case["override_basis"] == "independent-investigation"
+    assert case["autowork"]["reason"] == "unclassified-hold"
+
+
+def test_reconciliation_during_feedback_prevents_later_dispatch(
+    session, monkeypatch, tmp_path
+):
+    _, run = session
+
+    def interrupt():
+        home = tmp_path / "state"
+        key = unblock.store.listing(home, "cases")["items"][0]["case_id"]
+        unblock.store.annotate(home, key, "result", "Interrupted session", "blocked")
+
+    stub_autowork(monkeypatch, "failed", on_request=interrupt)
+    row = run("Need feedback", "--session-id", THREAD, code=3)
+    assert row["reconciled"] and row["outcome"] == "blocked"
+
+
+def test_review_kind_and_receipt_scope(tmp_path, monkeypatch):
+    monkeypatch.setenv("AUTOWORK_LOG_DIR", str(tmp_path / "authorized"))
+    cwd = tmp_path / "project"
+    assert feedback.select_need("auto", "specific issue", Path("plan.md"), []) == "plan"
+    assert feedback.select_need("auto", "specification", Path("plan.md"), []) == "spec"
+    key = "req-" + "f" * 32
+    path = tmp_path / "outside" / key / "workflow-receipt.json"
+    with pytest.raises(ValueError, match="outside"):
+        feedback._verify(
+            {"decision_id": key, "receipt_ref": str(path)}, cwd, "rev", "plan", "task"
+        )

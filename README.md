@@ -363,7 +363,7 @@ no permission, satisfies no mandatory review and never changes policy.
   completion event. It preserves read-only or workspace-write access and limits
   unrestricted sessions to workspace writes. Unknown modes require a manual
   continuation. An active exec session never gets a second process.
-* For Codex Desktop, APU uses the local daemon's `queue --thread ID --resume`
+* For an idle Codex Desktop thread, APU uses the local daemon's `queue --thread ID --resume`
   and checks the acknowledgment against that UUID. A warning means resume
   may have failed even though the message was queued. Only sessions recorded
   as Codex Desktop with source `vscode` qualify for this route.
@@ -373,6 +373,8 @@ no permission, satisfies no mandatory review and never changes policy.
 APU reserves a single attempt per session snapshot before external work. It
 checks the binding again after feedback. A changed trace holds delivery. A
 second call for the same snapshot points to the earlier case without dispatch.
+If manual instructions were lost, the same call can reproduce them after
+checking the session and original instruction digest.
 Inspect the original thread before retrying after a crash, timeout or uncertain
 acknowledgment. `--timeout` sets seconds per operation (default 300, maximum
 3600, with catalog lookup and queue submission capped at 30).
@@ -390,8 +392,12 @@ decision and receipt against the request, method, revision and result. A
 matching result is advisory evidence. The agent receives its location and
 digest for verification. Missing methods, missing inputs, unavailable tools,
 holds, failed runs and unverified results enter the backlog separately.
+APU accepts receipts in the workspace or the user's Autowork requests directory.
+Set `AUTOWORK_LOG_DIR` when using a custom external log directory.
 Physical observations and unclassified holds also appear as distinct entries
 when no method fits. They never authorize an automated stand-in for a person.
+Credential and approval holds stay in the case history. They require the
+existing access or decision process and are excluded from the capability backlog.
 When feedback fails, the original agent still receives instructions to run
 local checks and try a different authorized approach.
 
