@@ -15,6 +15,8 @@ from . import unblock_store as store
 from .models import canonical_json, sha256_bytes
 from .state import resolve_state_home
 
+_CODEX_UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
 
 def add_parser(commands) -> None:
     p = commands.add_parser(
@@ -53,7 +55,7 @@ def add_parser(commands) -> None:
     p.add_argument(
         "--in-session",
         action="store_true",
-        help="return the next action directly to the running agent in the named active session",
+        help="return guidance here only (report-only in Codex Cloud without a local trace)",
     )
     p.add_argument(
         "--dry-run",
@@ -298,9 +300,7 @@ def _deliver(
         if session.active:
             return {"status": "continuation-ready", "reason": "desktop-still-active"}
         daemon = _daemon()
-        if not daemon or not re.fullmatch(
-            r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", key
-        ):
+        if not daemon or not _CODEX_UUID.fullmatch(key):
             return {"status": "continuation-ready", "reason": "no-local-queue-or-uuid"}
         proc = _launch(
             [str(daemon), "queue", "--thread", key, "--resume", "--message", prompt],
@@ -374,6 +374,138 @@ def _duplicate(home: Path, previous: dict, gate: dict) -> dict:
     return result
 
 
+def _new_case(
+    args: argparse.Namespace,
+    reason: str,
+    identity: list[str],
+    gate: dict,
+    need: str,
+    *,
+    incident_id: str | None = None,
+    diagnosis_id: str | None = None,
+) -> dict:
+    provider, session_id, cwd, _ = identity
+    return {
+        "schema_version": 1,
+        "case_id": "unblock-" + sha256_bytes(canonical_json(identity).encode())[:32],
+        "created_at": store.now(),
+        "incident_id": incident_id,
+        "diagnosis_id": diagnosis_id,
+        "provider": provider,
+        "session_id": session_id,
+        "cwd": cwd,
+        "objective": args.objective or "Original objective in the bound session",
+        "reason": reason,
+        "gate": gate,
+        "override": False,
+        "gap_open": False,
+        "autowork": {"status": "not-needed", "need": need},
+        "history": [],
+        "delivery": {"status": "reserved"},
+        "outcome": "unverified",
+    }
+
+
+def _hold(home: Path, row: dict) -> dict:
+    row["delivery"] = {"status": "held"}
+    row["autowork"]["status"] = "not-permitted"
+    if "human-only-observation" in row["gate"]["barriers"]:
+        row["autowork"].update(
+            need="observation", method="none", reason="human-only-observation"
+        )
+        row["gap_open"] = True
+    return store.save(home, row) or row
+
+
+def _cloud_context(session_id: str, cwd: Path) -> str | None:
+    """Caller hints suffice only for advice printed to this very process."""
+    environment = os.getenv("CODEX_ENVIRONMENT_ID", "").strip()
+    if (
+        not environment
+        or session_id != os.getenv("CODEX_THREAD_ID")
+        or session_id != os.getenv("CODEX_SESSION_ID")
+        or not _CODEX_UUID.fullmatch(session_id)
+        or cwd != Path.cwd().resolve()
+    ):
+        return None
+    # Any local evidence, even a partial or unparseable rollout, stays with
+    # the strict selector. Only a missing or empty directory qualifies.
+    root = watch.codex_trace_root()
+    if root.is_symlink():
+        return None
+    try:
+        if next(root.iterdir(), None) is not None:
+            return None
+    except FileNotFoundError:
+        pass
+    return sha256_bytes(environment.encode())
+
+
+def _cloud_attempt(
+    home: Path,
+    args: argparse.Namespace,
+    session_id: str,
+    cwd: Path,
+    context: str,
+    report: str,
+    reason: str,
+) -> dict:
+    """Keep a private case without creating a trace or an intervention target."""
+    if args.feedback not in {"none", "auto"} or args.subject or args.target:
+        raise ValueError(
+            "report-only recovery cannot request external feedback or file review"
+        )
+    need = feedback.select_need(args.feedback, reason, None, [])
+    gate = _gate(report, "", {"possible_barriers": watch._barriers(report)}, need)
+    # A report is the only snapshot available here. Never key a new attempt
+    # on a timestamp, tool call, or invented transcript.
+    snapshot = sha256_bytes(canonical_json([context, args.objective, reason]).encode())
+    identity = ["codex", session_id, str(cwd), "cloud-report:" + snapshot]
+    row = _new_case(args, reason, identity, gate, need)
+    row["attribution"] = {"source": "codex-cloud", "evidence": "report-only"}
+    if args.dry_run:
+        row["delivery"] = {"status": "preview"}
+        return row
+    previous = store.reserve(home, row)
+    if previous:
+        result = {**previous, "duplicate": True}
+        if previous["delivery"]["status"] == "in-session":
+            result["delivery"] = {
+                "status": "continuation-ready",
+                "reason": "use-earlier-instruction",
+            }
+        return result
+    if gate["barriers"]:
+        return _hold(home, row)
+    if need != "none":
+        row["gap_open"] = True
+        row["autowork"].update(
+            status="unavailable", method=feedback.METHODS[need], reason="report-only"
+        )
+    prompt = (
+        "Report-only recovery. No local transcript was available. Check the current "
+        "conversation for decisions, stops and permissions before acting. "
+        "This is advice for the caller only.\n\n"
+        + watch.intervention_prompt(
+            watch.RECOVERY_TEMPLATE_ID, incident={"description": report}
+        )
+    )
+    instruction = _instruction(prompt, row)
+    if (
+        _cloud_context(session_id, cwd) != context
+        or not watch.watcher_status(home)["enabled"]
+    ):
+        row["delivery"] = {"status": "held", "reason": "session-or-evidence-changed"}
+        return store.save(home, row) or row
+    row["delivery"] = {
+        "status": "in-session",
+        "instruction_sha256": sha256_bytes(instruction.encode()),
+    }
+    if reconciled := store.save(home, row):
+        return reconciled
+    return {**row, "instruction": instruction}
+
+
 def _attempt(home: Path, args: argparse.Namespace) -> dict:
     if not 1 <= args.timeout <= 3600:
         raise ValueError("timeout must be between 1 and 3600 seconds")
@@ -389,14 +521,30 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
     report = (
         f"Objective: {args.objective}\nHold: {reason}" if args.objective else reason
     )
-    _, incident = watch.mark_incident(
-        home,
-        report,
-        cwd=cwd,
-        provider=provider,
-        session_id=session_id,
-        asserted_signals=(watch.RECOVERY_SIGNAL,),
-    )
+    try:
+        _, incident = watch.mark_incident(
+            home,
+            report,
+            cwd=cwd,
+            provider=provider,
+            session_id=session_id,
+            asserted_signals=(watch.RECOVERY_SIGNAL,),
+        )
+    except watch.NoAttributionError as exc:
+        # mark_incident has already checked report length, secrets and watcher
+        # state. Keep all trace-based diagnoses and delivery paths unchanged.
+        if (
+            provider in {None, "codex"}
+            and session_id
+            and exc.result.reason_code in {"session_not_found", "trace_root_unavailable"}
+            and (context := _cloud_context(session_id, cwd))
+        ):
+            if not args.in_session:
+                raise ValueError(
+                    f"{exc}. Use --in-session for report-only advice in this cloud thread."
+                ) from exc
+            return _cloud_attempt(home, args, session_id, cwd, context, report, reason)
+        raise
     _, diagnosis = watch.diagnose_incident(home, incident_id=incident["incident_id"])
     bound = incident["session"]
     if args.in_session and not bound["active"]:
@@ -412,26 +560,15 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
         str(cwd),
         bound["trace_sha256"],
     ]
-    key = "unblock-" + sha256_bytes(canonical_json(identity).encode())[:32]
-    row = {
-        "schema_version": 1,
-        "case_id": key,
-        "created_at": store.now(),
-        "incident_id": incident["incident_id"],
-        "diagnosis_id": diagnosis["diagnosis_id"],
-        "provider": incident["provider"],
-        "session_id": bound["session_id"],
-        "cwd": str(cwd),
-        "objective": args.objective or "Original objective in the bound session",
-        "reason": reason,
-        "gate": gate,
-        "override": False,
-        "gap_open": False,
-        "autowork": {"status": "not-needed", "need": need},
-        "history": [],
-        "delivery": {"status": "reserved"},
-        "outcome": "unverified",
-    }
+    row = _new_case(
+        args,
+        reason,
+        identity,
+        gate,
+        need,
+        incident_id=incident["incident_id"],
+        diagnosis_id=diagnosis["diagnosis_id"],
+    )
     if args.dry_run:
         row["delivery"] = {"status": "preview"}
         row["autowork"] = {
@@ -444,18 +581,11 @@ def _attempt(home: Path, args: argparse.Namespace) -> dict:
     if previous:
         return _duplicate(home, previous, gate)
     if gate["barriers"]:
-        row["delivery"] = {"status": "held"}
-        row["autowork"]["status"] = "not-permitted"
-        if "human-only-observation" in gate["barriers"]:
-            row["autowork"].update(
-                need="observation", method="none", reason="human-only-observation"
-            )
-            row["gap_open"] = True
         row["instruction"] = (
             "Preserve the hold and respect any explicit stop. Where still authorized, "
             "finish independent checks and identify the smallest missing observation or approval."
         )
-        return store.save(home, row) or row
+        return _hold(home, row)
 
     def revalidate():
         _, _, prompt, session, _ = watch.validated_intervention_context(
@@ -557,6 +687,8 @@ def _display(result: dict) -> None:
                 )
         return
     delivery = result["delivery"]
+    if result.get("attribution", {}).get("evidence") == "report-only":
+        print("Codex Cloud report only. No trace, external delivery or override.")
     print(
         result["case_id"],
         result["gate"]["verdict"],
