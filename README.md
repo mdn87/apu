@@ -328,6 +328,105 @@ distinct material activations, a closed monitoring window, no implicating
 defects, and green close-window fixtures. One implicating escaped defect writes
 a visible APU-private demotion override without editing the profile.
 
+## Resume a stalled task
+
+Run `apu unblock` from the task's working directory. State what the agent
+stopped for and the outcome you still need. Keep private data out of the report.
+
+```console
+apu unblock "The agent asked me to run the export tests" --objective "Repair CSV export"
+apu unblock "Need a technical opinion on retry behavior" --feedback answer
+apu unblock "Check the implementation against the plan" --subject plan.md --target src/export.py
+apu unblock "Review the design" --subject spec.md --feedback spec --dry-run
+```
+
+The command uses the active Codex thread ID when present. Otherwise it requires
+one fresh, active session in this directory. For an idle session or ambiguity,
+pass `--provider codex` or `--provider claude-code` and `--session-id ID`.
+Existing freshness and directory checks apply. The preview records an incident
+and diagnosis without reserving delivery or calling Autowork.
+
+APU evaluates the report and recent assistant signals. Treat the verdict as
+guidance. A physical observation, explicit stop, required authority or other
+detected barrier holds delivery. Continue independent work where authorized.
+Use the existing UTP decision and grant process when a person must decide.
+An override records a decision to proceed under existing authority. It grants
+no permission, satisfies no mandatory review and never changes policy.
+
+### What continues
+
+* The calling agent receives the next instruction in place when an active
+  thread matches `CODEX_THREAD_ID` or `CLAUDE_CODE_SESSION_ID`. Follow it
+  in the same turn. Use `--in-session --session-id ID` to prevent any external
+  delivery. An unconfirmed caller receives a manual continuation.
+* An idle Codex exec session runs `codex exec resume`. APU checks for a turn
+  completion event. It preserves read-only or workspace-write access and limits
+  unrestricted sessions to workspace writes. Unknown modes require a manual
+  continuation. An active exec session never gets a second process.
+* For an idle Codex Desktop thread, APU uses the local daemon's `queue --thread ID --resume`
+  and checks the acknowledgment against that UUID. A warning means resume
+  may have failed even though the message was queued. Only sessions recorded
+  as Codex Desktop with source `vscode` qualify for this route.
+* Without a safe delivery path, including a separate Claude Code window,
+  APU prints the instruction for the original chat. No new Claude process starts.
+
+APU reserves a single attempt per session snapshot before external work. It
+checks the binding again after feedback. A changed trace holds delivery. A
+second call for the same snapshot points to the earlier case without dispatch.
+If manual instructions were lost, the same call can reproduce them after
+checking the session and original instruction digest.
+Inspect the original thread before retrying after a crash, timeout or uncertain
+acknowledgment. `--timeout` sets seconds per operation (default 300, maximum
+3600, with catalog lookup and queue submission capped at 30).
+
+### Feedback and failure handling
+
+Automatic routing uses a local read-only Autowork request for technical advice,
+a plan or specification review with `--subject`, or an implementation review
+with that anchor and one or more `--target` files. Select a route with
+`--feedback answer|plan|spec|implementation` or skip it with `--feedback none`.
+Routine tests go directly to the agent. All review files must be in the workspace.
+
+APU checks catalog eligibility, command exit, workflow state and the saved
+decision and receipt against the request, method, revision and result. A
+matching result is advisory evidence. The agent receives its location and
+digest for verification. Missing methods, missing inputs, unavailable tools,
+holds, failed runs and unverified results enter the backlog separately.
+APU accepts receipts in the workspace or the user's Autowork requests directory.
+Set `AUTOWORK_LOG_DIR` when using a custom external log directory.
+Physical observations and unclassified holds also appear as distinct entries
+when no method fits. They never authorize an automated stand-in for a person.
+Credential and approval holds stay in the case history. They require the
+existing access or decision process and are excluded from the capability backlog.
+When feedback fails, the original agent still receives instructions to run
+local checks and try a different authorized approach.
+
+### Review a case
+
+```console
+apu unblock --list cases
+apu unblock --list overrides
+apu unblock --list backlog
+apu unblock --show CASE
+apu unblock --revisit CASE --note "Hardware access is now required for this check."
+apu unblock --resolve-gap CASE --note "Verified the new reviewer against the fixture."
+apu unblock --record CASE --result completed --note "The repaired export opened with all 23 rows."
+```
+
+Replace `CASE` with the printed `unblock-...` ID. The override register and
+grouped capability backlog are views of private cases in
+`APU_HOME/behavior/unblock`. Each case links to its incident and diagnosis.
+The override basis distinguishes technical advice, routine verification and
+independent work after a failed consultation. Uncertain deliveries stay in
+the case list. Notes preserve the original assessment. Closing a gap
+affects only that occurrence. A reported result (`completed`, `blocked` or
+`failed`) is separate from dispatch and from any verified human approval.
+After checking that an interrupted process has ended, `--record` can reconcile
+a stranded reservation without resending the request.
+Use `--json` for structured output. Exit 0 indicates a normal operation or
+handoff, 1 an error, 2 a hold or manual continuation, and 3 an uncertain
+delivery. Invalid CLI syntax also exits 2.
+
 ## Behavioral pressure watch
 
 The live watcher detects likely `primary-agent-autonomy-loss` in existing Codex

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `apu unblock` for session-bound recovery, checked Autowork feedback,
+  a gate override register and a grouped capability backlog. Show delivery
+  status separately from the reported outcome of the original task.
+
 - Detect user-verification handoffs in Codex and Claude sessions and operator
   reports. Distinguish affirmative physical/access/subjective barriers from
   routine testing topics.
