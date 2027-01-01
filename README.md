@@ -343,8 +343,8 @@ apu unblock "Review the design" --subject spec.md --feedback spec --dry-run
 The command uses the active Codex thread ID when present. Otherwise it requires
 one fresh, active session in this directory. For an idle session or ambiguity,
 pass `--provider codex` or `--provider claude-code` and `--session-id ID`.
-Existing freshness and directory checks apply. The preview records an incident
-and diagnosis without reserving delivery or calling Autowork.
+Existing freshness and directory checks apply. With a transcript, the preview
+records an incident and diagnosis without reserving delivery or calling Autowork.
 
 APU evaluates the report and recent assistant signals. Treat the verdict as
 guidance. A physical observation, explicit stop, required authority or other
@@ -352,6 +352,35 @@ detected barrier holds delivery. Continue independent work where authorized.
 Use the existing UTP decision and grant process when a person must decide.
 An override records a decision to proceed under existing authority. It grants
 no permission, satisfies no mandatory review and never changes policy.
+
+### Codex Cloud without a local transcript
+
+Run this in the current thread's working directory. Include the original
+objective and any real constraints in the report.
+
+```console
+apu unblock "The agent stopped before checking the export" --objective "Repair CSV export" --in-session --feedback none
+```
+
+APU tries the normal transcript selector first. If the Codex sessions directory
+is empty or absent, `--in-session` can return **report-only** guidance. This
+requires a nonempty `CODEX_ENVIRONMENT_ID`, the same UUID in `CODEX_THREAD_ID`
+and `CODEX_SESSION_ID`, and the process's current working directory. Any supplied
+session ID must match. Stale, conflicting or unreadable local evidence still
+blocks this path.
+
+The environment identifies the caller for local advice only. APU cannot
+independently verify the conversation. Check the original instructions and
+permissions before acting. Reported barriers still hold. This mode never
+creates a transcript, issues an override, runs Autowork or sends a message.
+Explicit feedback or file reviews require a transcript. When automatic routing
+detects a need for advice, the case records the missing feedback in the backlog.
+
+The preview creates no case. A live call saves one private case per environment,
+thread, directory, objective and report. Repeating it references that case.
+`in-session` means the caller received guidance. The task outcome starts as
+`unverified`. Use `--show` and `--record` in the same environment while its state
+is available.
 
 ### What continues
 
@@ -415,7 +444,9 @@ apu unblock --record CASE --result completed --note "The repaired export opened 
 
 Replace `CASE` with the printed `unblock-...` ID. The override register and
 grouped capability backlog are views of private cases in
-`APU_HOME/behavior/unblock`. Each case links to its incident and diagnosis.
+`APU_HOME/behavior/unblock`. Transcript-backed cases link to their incident and
+diagnosis. Cloud cases with `attribution.evidence` set to `report-only` leave
+both IDs null.
 The override basis distinguishes technical advice, routine verification and
 independent work after a failed consultation. Uncertain deliveries stay in
 the case list. Notes preserve the original assessment. Closing a gap

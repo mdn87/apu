@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Support report-only `apu unblock --in-session` in Codex Cloud when the
+  current thread has no local transcript. Keep guidance local and preserve
+  the normal session checks for recorded conversations.
+
 - Add `apu unblock` for session-bound recovery, checked Autowork feedback,
   a gate override register and a grouped capability backlog. Show delivery
   status separately from the reported outcome of the original task.

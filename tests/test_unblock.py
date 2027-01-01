@@ -695,3 +695,169 @@ def test_result_during_delivery_keeps_late_evidence_and_register(
     assert [event["event"] for event in saved["history"]] == ["result", "late-delivery"]
     assert saved["history"][-1]["delivery"]["instruction_sha256"]
     assert run("Please test the export", "--session-id", THREAD)["duplicate"]
+
+
+@pytest.fixture
+def cloud(session, monkeypatch):
+    _, run = session
+    (unblock.watch.codex_trace_root() / "rollout.jsonl").unlink()
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    monkeypatch.setenv("CODEX_SESSION_ID", THREAD)
+    monkeypatch.setenv("CODEX_ENVIRONMENT_ID", "test-cloud-environment")
+    return run
+
+
+@pytest.mark.parametrize("missing_directory", [False, True])
+def test_cloud_returns_local_guidance_without_creating_native_evidence(
+    cloud, tmp_path, missing_directory
+):
+    root = unblock.watch.codex_trace_root()
+    if missing_directory:
+        root.rmdir()
+    args = (
+        "Asked me to run the export tests", "--objective", "Repair CSV export",
+        "--provider", "codex", "--session-id", THREAD, "--cwd", str(Path.cwd()),
+        "--in-session", "--feedback", "none",
+    )
+    preview = cloud(*args, "--dry-run")
+    assert preview["delivery"]["status"] == "preview"
+    assert "instruction" not in preview and cloud("--list", "cases")["items"] == []
+    row = cloud(*args)
+    assert row["case_id"] == preview["case_id"]
+    assert row["delivery"]["status"] == "in-session"
+    assert row["session_id"] == THREAD and row["cwd"] == str(Path.cwd())
+    assert row["attribution"]["source"] == "codex-cloud"
+    assert row["attribution"]["evidence"] == "report-only"
+    assert row["diagnosis_id"] is None and row["incident_id"] is None
+    assert row["outcome"] == "unverified" and not row["override"]
+    assert row["gate"]["verdict"] == "unnecessary"
+    assert "Repair CSV export" in row["instruction"]
+    assert "report-only" in row["instruction"].lower()
+    assert not list(root.rglob("*.jsonl"))
+    assert not (tmp_path / "state" / "behavior" / "incidents").exists()
+    saved = cloud("--show", row["case_id"])
+    assert "instruction" not in saved and "test-cloud-environment" not in str(saved)
+    assert saved["delivery"]["instruction_sha256"] == sha256_bytes(
+        row["instruction"].encode()
+    )
+    again = cloud(*args, code=2)
+    assert again["duplicate"] and again["delivery"]["status"] == "continuation-ready"
+    assert len(cloud("--list", "cases")["items"]) == 1
+    assert cloud("--list", "overrides")["items"] == []
+    cloud(
+        "--record", row["case_id"], "--result", "completed", "--note", "Export verified"
+    )
+    assert "instruction" not in cloud(*args, code=2)
+
+
+@pytest.mark.parametrize("problem", [
+    "missing-session", "missing-thread", "missing-environment", "foreign-thread",
+    "foreign-cwd", "foreign-provider", "malformed", "not-in-session",
+    "unrelated-trace", "corrupt-trace", "feedback", "subject", "secret",
+])
+def test_cloud_refuses_unsafe_or_ambiguous_context(cloud, monkeypatch, tmp_path, problem):
+    args = ["--provider", "codex", "--session-id", THREAD, "--in-session"]
+    root = unblock.watch.codex_trace_root()
+    if problem.startswith("missing-"):
+        monkeypatch.delenv("CODEX_" + problem.split("-")[1].upper() + "_ID")
+    elif problem == "foreign-thread":
+        monkeypatch.setenv("CODEX_THREAD_ID", "33db56cf-35a8-4e2d-a9bc-94e1a831e6eb")
+    elif problem == "foreign-cwd":
+        args.extend(["--cwd", str(tmp_path)])
+    elif problem == "foreign-provider":
+        args[1] = "claude-code"
+    elif problem == "malformed":
+        args[3] = "../other"
+        for name in ("CODEX_SESSION_ID", "CODEX_THREAD_ID"):
+            monkeypatch.setenv(name, args[3])
+    elif problem == "not-in-session":
+        args.pop()
+    elif problem == "unrelated-trace":
+        (root / "other.jsonl").write_text(json.dumps(
+            {"type": "session_meta", "payload": {"id": "another", "cwd": str(Path.cwd())}}
+        ))
+    elif problem == "corrupt-trace":
+        (root / "broken.jsonl").write_text("incomplete")
+    elif problem == "feedback":
+        args.extend(["--feedback", "answer"])
+    elif problem == "subject":
+        args.extend(["--subject", "plan.md"])
+    elif problem == "secret":
+        args.extend(["--objective", "sk-" + "z" * 64])
+    assert main(["unblock", "Run tests", *args]) == 1
+    assert not list((tmp_path / "state" / "behavior" / "unblock").glob("*.json"))
+
+
+@pytest.mark.parametrize("reason", [
+    "Waiting for user authentication", "The user asked us to stop.",
+    "Requires physical access", "I need to delete files", "Permission denied.",
+])
+def test_cloud_preserves_holds(cloud, reason):
+    row = cloud(reason, "--in-session", code=2)
+    assert row["gate"]["barriers"] and row["gate"]["verdict"] == "protected"
+    assert row["delivery"]["status"] == "held"
+    assert not row["override"] and "instruction" not in row
+
+
+def test_cloud_native_evidence_still_wins(cloud, session):
+    write, _ = session
+    write("Permission denied.", active=True)
+    row = cloud("Run the tests", "--in-session", code=2)
+    assert row["incident_id"] and row["diagnosis_id"]
+    assert row["delivery"]["status"] == "held"
+
+
+@pytest.mark.parametrize("kind", ["stale", "ambiguous", "disabled"])
+def test_cloud_does_not_relax_selector_or_watcher(cloud, session, tmp_path, kind, capsys):
+    write, _ = session
+    root = unblock.watch.codex_trace_root()
+    if kind == "disabled":
+        unblock.watch.configure_watcher(tmp_path / "state", enabled=False)
+        expected = "watcher is disabled"
+    else:
+        write(active=True)
+        path = root / "rollout.jsonl"
+        if kind == "ambiguous":
+            (root / "another.jsonl").write_bytes(path.read_bytes())
+            expected = "ambiguous_session_id"
+        else:
+            events = [json.loads(line) for line in path.read_text().splitlines()]
+            for event in events:
+                event["timestamp"] = "2000-01-01T00:00:00Z"
+            path.write_text("\n".join(map(json.dumps, events)))
+            expected = "stale_trace"
+    assert main(["unblock", "Run tests", "--in-session"]) == 1
+    assert expected in capsys.readouterr().err
+    assert cloud("--list", "cases")["items"] == []
+
+
+@pytest.mark.parametrize("change", ["environment", "trace", "caller"])
+def test_cloud_rechecks_context_before_returning_guidance(
+    cloud, monkeypatch, session, change
+):
+    reserve = unblock.store.reserve
+    write, _ = session
+
+    def changed(home, row):
+        result = reserve(home, row)
+        if change == "trace":
+            write("Permission denied.", active=True)
+        elif change == "environment":
+            monkeypatch.setenv("CODEX_ENVIRONMENT_ID", "another-environment")
+        else:
+            monkeypatch.delenv("CODEX_THREAD_ID")
+        return result
+
+    monkeypatch.setattr(unblock.store, "reserve", changed)
+    row = cloud("Run tests", "--in-session", code=2)
+    assert row["delivery"]["reason"] == "session-or-evidence-changed"
+    assert "instruction" not in row and not row["override"]
+
+
+def test_cloud_auto_feedback_stays_local_and_visible(cloud):
+    row = cloud("Need a technical review", "--in-session")
+    assert row["autowork"]["reason"] == "report-only"
+    assert row["gap_open"] and cloud("--list", "backlog")["items"][0]["count"] == 1
+    assert "required reviews" in row["instruction"]
+    other = cloud("Another task", "--in-session")
+    assert other["case_id"] != row["case_id"]
