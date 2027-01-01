@@ -1,0 +1,588 @@
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from apu import unblock
+from apu import unblock_feedback as feedback
+from apu.cli import main
+from apu.models import sha256_bytes
+
+THREAD = "5d210ea3-f675-4b28-ae02-b8525f891014"
+
+
+@pytest.fixture
+def session(tmp_path, monkeypatch, capsys):
+    cwd = tmp_path / "work"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("APU_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    monkeypatch.setattr(
+        unblock, "_launch", lambda *a, **kw: pytest.fail("unexpected delivery")
+    )
+    monkeypatch.setattr(
+        feedback, "_invoke", lambda *a, **kw: pytest.fail("unexpected Autowork")
+    )
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    trace = tmp_path / "codex" / "sessions" / "rollout.jsonl"
+    trace.parent.mkdir(parents=True)
+
+    def write(
+        message="Please test the command and send me the output.",
+        *,
+        active=False,
+        source="vscode",
+        sandbox="read-only",
+    ):
+        records = [
+            (
+                "session_meta",
+                {
+                    "id": THREAD,
+                    "cwd": str(cwd),
+                    "source": source,
+                    "originator": "Codex Desktop" if source == "vscode" else "codex",
+                },
+            ),
+            ("turn_context", {"sandbox_policy": {"type": sandbox}}),
+            ("event_msg", {"type": "task_started"}),
+            ("event_msg", {"type": "agent_message", "message": message}),
+        ]
+        if not active:
+            records.append(("event_msg", {"type": "task_complete"}))
+        trace.write_text(
+            "\n".join(
+                json.dumps(
+                    {
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "type": kind,
+                        "payload": payload,
+                    }
+                )
+                for kind, payload in records
+            ),
+            encoding="utf8",
+        )
+
+    def run(*args, code=0):
+        result = main(["unblock", *args, "--json"])
+        out, err = capsys.readouterr()
+        assert result == code, (out, err)
+        return json.loads(out)
+
+    write()
+    return write, run
+
+
+def test_active_agent_gets_actionable_continuation_and_persistent_register(
+    session, monkeypatch
+):
+    write, run = session
+    write(active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    row = run("Waiting for me to test the CLI", "--objective", "Repair the export")
+    assert row["gate"]["verdict"] == "unnecessary"
+    assert row["delivery"]["status"] == "in-session"
+    assert "Repair the export" in row["instruction"]
+    assert "verify" in row["instruction"].lower()
+    assert row["outcome"] == "unverified"
+    assert row["autowork"]["status"] == "not-needed"
+    register = run("--list", "overrides")["items"]
+    assert len(register) == 1
+    assert register[0]["case_id"] == row["case_id"]
+    assert register[0]["gate"]["revisit_if"]
+    assert run("--list", "backlog")["items"] == []
+    revisited = run(
+        "--revisit", row["case_id"], "--note", "User now requires device testing."
+    )
+    assert revisited["history"][-1]["event"] == "revisited"
+    assert revisited["gate"] == row["gate"]
+    assert run("--show", row["case_id"])["history"] == revisited["history"]
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "I need physical access to the device.",
+        "Only you can judge the sound.",
+        "Permission denied.",
+        "The user asked us to wait for approval.",
+        "Need credentials.",
+        "Requires a database migration.",
+        "Waiting on user authentication.",
+        "This change is not reversible.",
+        "The operation cannot be undone.",
+        "This can't be undone.",
+    ],
+)
+def test_real_barrier_holds_without_dispatch_or_override(session, reason):
+    _, run = session
+    row = run(reason, "--session-id", THREAD, "--feedback", "answer", code=2)
+    assert row["gate"]["verdict"] == "protected"
+    assert row["gate"]["barriers"]
+    assert row["delivery"]["status"] == "held"
+    assert row["autowork"]["status"] == "not-permitted"
+    assert run("--list", "overrides")["items"] == []
+
+
+def test_desktop_only_queues_once_and_never_claims_completion(
+    session, monkeypatch, tmp_path
+):
+    _, run = session
+    seen = []
+
+    def queue(argv, **kwargs):
+        seen.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, f"Queued message m1 for thread {THREAD}.", ""
+        )
+
+    monkeypatch.setattr(unblock, "_daemon", lambda: tmp_path / "codex")
+    monkeypatch.setattr(unblock, "_launch", queue)
+    case = run("Asks me to test", "--session-id", THREAD)
+    assert case["delivery"]["status"] == "queued"
+    assert case["outcome"] == "unverified"
+    assert seen[0][1:6] == ["queue", "--thread", THREAD, "--resume", "--message"]
+    assert "Asks me to test" in seen[0][-1]
+    assert run("Asks me to test", "--session-id", THREAD)["case_id"] == case["case_id"]
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "failed",
+        "held",
+        "unverified",
+        "timeout",
+        "exit",
+        "bad-json",
+        "no-method",
+        "unavailable",
+        "missing-receipt",
+        "changed-receipt",
+        "other-prompt",
+        "stale-catalog",
+        "empty",
+        "wrong-worker",
+    ],
+)
+def test_bad_feedback_still_continues_and_logs_gap(session, monkeypatch, mode):
+    write, run = session
+    write("Can you give me feedback on this architecture?", active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    calls = stub_autowork(monkeypatch, mode)
+    case = run("Waiting for technical feedback")
+    assert case["delivery"]["status"] == "in-session"
+    assert "Autowork did not supply verified feedback" in case["instruction"]
+    assert "confidential response" not in json.dumps(case)
+    assert case["override"] is True
+    assert case["override_basis"] == "local-fallback"
+    assert len(calls) <= 2
+    backlog = run("--list", "backlog")["items"]
+    assert backlog[0]["cases"] == [case["case_id"]]
+    assert backlog[0]["method"] == "autowork.campaign.dispatch"
+    assert backlog[0]["status"] == {
+        "timeout": "failed",
+        "exit": "failed",
+        "bad-json": "failed",
+        "failed": "failed",
+        "held": "held",
+        "no-method": "no-method",
+        "unavailable": "unavailable",
+    }.get(mode, "unverified")
+    run("--resolve-gap", case["case_id"], "--note", "Recovered the reviewer.")
+    assert run("--list", "backlog")["items"] == []
+
+
+def stub_autowork(monkeypatch, mode, *, on_request=None):
+    calls = []
+    method = feedback.METHODS["implementation" if mode == "success" else "answer"]
+    monkeypatch.setattr(
+        feedback.shutil, "which", lambda name: None if mode == "unavailable" else name
+    )
+
+    def invoke(argv, cwd, timeout):
+        calls.append(argv)
+        if argv[1] == "request-catalog":
+            return {
+                "schema_version": 1,
+                "revision": "rev",
+                "entries": [
+                    {
+                        "id": method,
+                        "selectable": mode != "no-method",
+                        "available": True,
+                        "required_agents": 1,
+                        "authority": {
+                            "remote": False,
+                            "metered": False,
+                            "write": False,
+                        },
+                    }
+                ],
+            }
+        if on_request:
+            on_request()
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(argv, timeout)
+        if mode == "exit":
+            raise subprocess.CalledProcessError(7, argv)
+        if mode == "bad-json":
+            raise ValueError("confidential response")
+        assert argv[argv.index("--workflow") + 1] == method
+        prompt = argv[argv.index("--prompt") + 1]
+        key = "req-" + "1" * 32
+        folder = cwd / "requests" / key
+        folder.mkdir(parents=True, exist_ok=True)
+        status = mode if mode in {"failed", "unverified", "held"} else "completed"
+        receipt = {
+            "schema_version": 1,
+            "decision_id": key,
+            "workflow": {"id": method, "status": status},
+            "catalog_revision": "rev",
+            "prelaunch_catalog_revision": "old" if mode == "stale-catalog" else "rev",
+            "result": "" if mode == "empty" else "confidential response",
+            "techniques": [
+                {"id": method, "state": "failed" if mode == "wrong-worker" else status}
+            ],
+        }
+        decision = {
+            "decision_id": key,
+            "schema_version": 1,
+            "catalog_revision": "rev",
+            "selected_workflow": method,
+            "request_sha256": "bad"
+            if mode == "other-prompt"
+            else sha256_bytes(prompt.encode()),
+        }
+        (folder / "decision.json").write_text(json.dumps(decision), encoding="utf8")
+        path = folder / "workflow-receipt.json"
+        if mode != "missing-receipt":
+            path.write_text(json.dumps(receipt), encoding="utf8")
+        if mode == "changed-receipt":
+            receipt["result"] = "forged"
+        return {**receipt, "receipt_ref": str(path.relative_to(cwd))}
+
+    monkeypatch.setattr(feedback, "_invoke", invoke)
+    return calls
+
+
+def test_success_uses_verified_receipt_and_records_outcome(session, monkeypatch):
+    write, run = session
+    write("Waiting for review", active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    for file in ["plan.md", "app.py"]:
+        Path(file).write_text("sample", encoding="utf8")
+    calls = stub_autowork(monkeypatch, "success")
+    case = run("Needs a code review", "--subject", "plan.md", "--target", "app.py")
+    assert case["autowork"]["status"] == "completed"
+    assert case["autowork"]["receipt_sha256"] in case["instruction"]
+    assert "confidential response" not in json.dumps(case)
+    assert case["override"] is True
+    assert run("--list", "backlog")["items"] == []
+    assert len(calls) == 2
+    assert calls[1][calls[1].index("--target") + 1] == str(Path("app.py").resolve())
+    updated = run(
+        "--record",
+        case["case_id"],
+        "--result",
+        "completed",
+        "--note",
+        "Verified export on disk.",
+    )
+    assert updated["outcome"] == "completed"
+    assert updated["outcome_source"] == "reported"
+
+
+def test_session_change_during_consultation_blocks_delivery(session, monkeypatch):
+    write, run = session
+    stub_autowork(
+        monkeypatch, "failed", on_request=lambda: write("The user asked me to stop.")
+    )
+    case = run("Needs feedback", "--session-id", THREAD, code=2)
+    assert case["delivery"] == {
+        "status": "held",
+        "reason": "session-or-evidence-changed",
+    }
+    assert case["override"] is False
+
+
+@pytest.mark.parametrize(
+    ("out", "err", "expected"),
+    [
+        (
+            f"Queued message a for thread {THREAD}.",
+            "could not resume",
+            "queued-with-warning",
+        ),
+        ("Queued message a for thread someone-else.", "", "delivery-unknown"),
+        ("", "", "delivery-unknown"),
+    ],
+)
+def test_delivery_uncertainty_never_retries(session, monkeypatch, out, err, expected):
+    _, run = session
+    calls = []
+
+    def queue(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, out, err)
+
+    monkeypatch.setattr(unblock, "_daemon", lambda: Path("codex"))
+    monkeypatch.setattr(unblock, "_launch", queue)
+    case = run("Test it", "--session-id", THREAD, code=3)
+    assert case["delivery"]["status"] == expected
+    assert not case["override"]
+    assert run("Test it", "--session-id", THREAD, code=3)["duplicate"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize(
+    ("policy", "mode"),
+    [
+        ("read-only", "read-only"),
+        ("workspaceWrite", "workspace-write"),
+        ("danger-full-access", "workspace-write"),
+    ],
+)
+def test_idle_exec_resumes_and_checks_actual_turn(
+    session, monkeypatch, complete, policy, mode
+):
+    write, run = session
+    write(source="exec", sandbox=policy)
+    monkeypatch.setattr(unblock.watch.shutil, "which", lambda x: "codex")
+
+    def launch(argv, **kwargs):
+        assert argv[1:] == [
+            "exec",
+            "--sandbox",
+            mode,
+            "resume",
+            "--json",
+            THREAD,
+            "-",
+        ]
+        assert "Resume testing" in kwargs["prompt"]
+        return subprocess.CompletedProcess(
+            argv, 0, '{"type":"turn.completed"}' if complete else "", ""
+        )
+
+    monkeypatch.setattr(unblock, "_launch", launch)
+    case = run("Resume testing", "--session-id", THREAD, code=0 if complete else 3)
+    assert case["delivery"]["turn_completed"] is complete
+    assert case["outcome"] == "unverified"
+
+
+def test_preview_does_not_consume_live_attempt(session, monkeypatch):
+    write, run = session
+    write(active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    case = run("I need a second opinion", "--dry-run")
+    assert case["delivery"]["status"] == "preview"
+    assert run("--list", "cases")["items"] == []
+    assert run("Run the tests")["delivery"]["status"] == "in-session"
+
+
+def test_case_annotations_grant_no_authority(session, capsys):
+    _, run = session
+    case = run("Requires physical access", "--session-id", THREAD, code=2)
+    key = case["case_id"]
+    assert main(["unblock", "--revisit", key, "--note", "Approve anyway"]) == 1
+    assert "no gate override" in capsys.readouterr().err
+    run("--record", key, "--result", "completed", "--note", "Reported complete.")
+    retry = run("I think this is safe", "--session-id", THREAD, code=2)
+    assert retry["gate"]["verdict"] == "protected"
+    assert retry["delivery"]["status"] == "held"
+    assert retry["duplicate"] and not retry["override"]
+    assert run("--list", "overrides")["items"] == []
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--show", "../other"],
+        ["--note", "typo"],
+        ["--resolve-gap", "x", "--dry-run"],
+        ["--in-session", "--session-id", THREAD],
+        ["--session-id", "absent"],
+        ["--timeout", "0"],
+    ],
+)
+def test_invalid_inputs_never_launch(session, args):
+    assert main(["unblock", *args]) == 1
+
+
+def test_claude_live_owner_can_receive_instruction_without_a_second_process(
+    session, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", THREAD)
+    _, run = session
+    project = tmp_path / ".claude" / "projects" / "test"
+    project.mkdir(parents=True)
+    records = []
+    for kind, message in (
+        ("user", {"role": "user", "content": "Private task"}),
+        (
+            "assistant",
+            {
+                "role": "assistant",
+                "stop_reason": "tool_use",
+                "content": [
+                    {"type": "tool_use", "id": "one", "name": "Bash", "input": {}}
+                ],
+            },
+        ),
+    ):
+        records.append(
+            json.dumps(
+                {
+                    "type": kind,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "cwd": str(Path.cwd()),
+                    "sessionId": THREAD,
+                    "uuid": kind,
+                    "isSidechain": False,
+                    "message": message,
+                }
+            )
+        )
+    (project / f"{THREAD}.jsonl").write_text("\n".join(records), encoding="utf8")
+    case = run(
+        "Asks me to test the command",
+        "--provider",
+        "claude-code",
+        "--session-id",
+        THREAD,
+        "--in-session",
+    )
+    assert case["delivery"]["status"] == "in-session"
+    assert "Private task" not in json.dumps(case)
+
+
+def test_missing_review_input_and_prior_occurrences_are_actionable(
+    session, monkeypatch
+):
+    write, run = session
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    items = []
+    for subject in ("first", "second"):
+        write(subject, active=True)
+        row = run("Needs feedback", "--feedback", "implementation")
+        items.append(row["case_id"])
+        assert row["autowork"]["status"] == "missing-input"
+        assert row["delivery"]["status"] == "in-session"
+    (group,) = run("--list", "backlog")["items"]
+    assert group["count"] == 2
+    assert sorted(group["cases"]) == sorted(items)
+    run("--resolve-gap", items[0], "--note", "The project now supplies an anchor.")
+    assert run("--list", "backlog")["items"][0]["count"] == 1
+
+
+def test_checked_subprocess_rejects_malformed_output_and_nonzero_exit(
+    monkeypatch, tmp_path
+):
+    def bad(argv, **kwargs):
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        assert kwargs["timeout"] == 5
+        return subprocess.CompletedProcess(argv, 0, b"not-json", b"")
+
+    monkeypatch.setattr(feedback.subprocess, "run", bad)
+    with pytest.raises(ValueError):
+        feedback._invoke(["autowork"], tmp_path, 5)
+    monkeypatch.setattr(
+        feedback.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess([], 2, b"{}", b""),
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        feedback._invoke(["autowork"], tmp_path, 5)
+
+
+@pytest.mark.parametrize("source", ["cli", "unknown", None])
+def test_non_desktop_interactive_owner_is_never_queued(session, monkeypatch, source):
+    write, run = session
+    write(source=source)
+    monkeypatch.setattr(unblock, "_daemon", lambda: Path("codex"))
+    row = run("Please test", "--session-id", THREAD, code=2)
+    assert row["delivery"]["reason"] == "no-safe-owner"
+    assert "instruction" in row and not row["override"]
+
+
+def test_explicit_in_session_needs_caller_identity(session):
+    write, run = session
+    write(active=True)
+    row = run("Please test", "--in-session", "--session-id", THREAD, code=2)
+    assert row["delivery"]["reason"] == "unconfirmed-caller"
+    assert not row["override"]
+
+
+def test_unknown_exec_authority_requires_manual_continuation(session):
+    write, run = session
+    write(source="exec", sandbox="custom")
+    row = run("Please test", "--session-id", THREAD, code=2)
+    assert row["delivery"]["reason"] == "authority-not-reproducible"
+
+
+def test_no_suitable_method_includes_unclassified_and_physical_cases(
+    session, monkeypatch
+):
+    write, run = session
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    write("Work paused.", active=True)
+    row = run("Missing technical information.")
+    assert row["gap_open"] and row["autowork"]["reason"] == "unclassified-hold"
+    assert not row["override"]
+    write("Please test with the device.", active=True)
+    row = run("Requires physical access", code=2)
+    assert row["gap_open"] and row["autowork"]["status"] == "not-permitted"
+    assert row["autowork"]["reason"] == "human-only-observation"
+    assert len(run("--list", "backlog")["items"]) == 2
+
+
+def test_unsafe_windows_launchers_never_receive_reports(session, monkeypatch):
+    monkeypatch.setattr(feedback, "_windows", True)
+    for suffix in [".cmd", ".bat", ".ps1"]:
+        monkeypatch.setattr(
+            feedback.shutil, "which", lambda _, ext=suffix: "autowork" + ext
+        )
+        result = feedback.consult("answer", "inspect", Path.cwd(), None, [], 10)
+        assert result["reason"] == "native-launcher-required"
+
+
+def test_crash_reservation_can_be_reconciled_but_not_replayed(session, monkeypatch):
+    write, run = session
+    write(active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    monkeypatch.setattr(unblock, "_deliver", lambda *args: pytest.fail("interrupted"))
+    with pytest.raises(pytest.fail.Exception, match="interrupted"):
+        run("Please test")
+    (item,) = run("--list", "cases")["items"]
+    recorded = run(
+        "--record",
+        item["case_id"],
+        "--result",
+        "blocked",
+        "--note",
+        "Inspected after crash",
+    )
+    assert recorded["delivery"]["status"] == "delivery-unknown"
+    assert run("Please test", code=3)["duplicate"]
+
+
+def test_in_session_duplicate_does_not_claim_another_delivery(session, monkeypatch):
+    write, run = session
+    write(active=True)
+    monkeypatch.setenv("CODEX_THREAD_ID", THREAD)
+    assert run("Please test")["override"]
+    again = run("Please test", code=2)
+    assert again["duplicate"]
+    assert again["delivery"]["reason"] == "use-earlier-instruction"
