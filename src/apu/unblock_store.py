@@ -47,6 +47,26 @@ def save(home: Path, case: dict) -> dict | None:
         # A manual crash reconciliation may have closed this reservation.
         current = load(home, case["case_id"])
         if current["delivery"]["status"] != "reserved":
+            # A result can arrive while the launcher waits for the provider.
+            # Preserve that report and the eventual delivery as separate facts.
+            if (
+                "instruction_sha256" in case["delivery"]
+                and current["delivery"].get("reason") == "manually-reconciled"
+            ):
+                current["history"].append(
+                    {
+                        "event": "late-delivery",
+                        "at": now(),
+                        "delivery": case["delivery"],
+                    }
+                )
+                for field in ("delivery", "override", "override_basis"):
+                    if field in case:
+                        current[field] = case[field]
+                if current["autowork"]["status"] == "not-needed":
+                    current["autowork"] = case["autowork"]
+                    current["gap_open"] = case["gap_open"]
+                write_json_atomic(_path(home, case["case_id"]), current)
             return {**current, "reconciled": True}
         write_json_atomic(_path(home, case["case_id"]), case)
         return None

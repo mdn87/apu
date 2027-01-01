@@ -368,7 +368,8 @@ def _duplicate(home: Path, previous: dict, gate: dict) -> dict:
         or session.barrier_codes
         or sha256_bytes(instruction.encode()) != delivery["instruction_sha256"]
     ):
-        raise ValueError("cannot reproduce the original continuation")
+        result["delivery"] = {"status": "held", "reason": "session-or-evidence-changed"}
+        return result
     result["instruction"] = instruction
     return result
 

@@ -137,6 +137,9 @@ def test_real_barrier_holds_without_dispatch_or_override(session, reason):
     assert row["delivery"]["status"] == "held"
     assert row["autowork"]["status"] == "not-permitted"
     assert run("--list", "overrides")["items"] == []
+    assert run("--list", "cases")["items"][0]["case_id"] == row["case_id"]
+    if "human-only-observation" not in row["gate"]["barriers"]:
+        assert run("--list", "backlog")["items"] == []
 
 
 def test_desktop_only_queues_once_and_never_claims_completion(
@@ -209,7 +212,7 @@ def test_bad_feedback_still_continues_and_logs_gap(session, monkeypatch, mode):
     assert run("--list", "backlog")["items"] == []
 
 
-def stub_autowork(monkeypatch, mode, *, on_request=None):
+def stub_autowork(monkeypatch, mode, *, on_request=None, log_dir=None):
     calls = []
     method = feedback.METHODS["implementation" if mode == "success" else "answer"]
     monkeypatch.setattr(
@@ -247,7 +250,7 @@ def stub_autowork(monkeypatch, mode, *, on_request=None):
         assert argv[argv.index("--workflow") + 1] == method
         prompt = argv[argv.index("--prompt") + 1]
         key = "req-" + "1" * 32
-        folder = cwd / "requests" / key
+        folder = (log_dir or cwd) / "requests" / key
         folder.mkdir(parents=True, exist_ok=True)
         status = mode if mode in {"failed", "unverified", "held"} else "completed"
         receipt = {
@@ -276,7 +279,10 @@ def stub_autowork(monkeypatch, mode, *, on_request=None):
             path.write_text(json.dumps(receipt), encoding="utf8")
         if mode == "changed-receipt":
             receipt["result"] = "forged"
-        return {**receipt, "receipt_ref": str(path.relative_to(cwd))}
+        return {
+            **receipt,
+            "receipt_ref": str(path if log_dir else path.relative_to(cwd)),
+        }
 
     monkeypatch.setattr(feedback, "_invoke", invoke)
     return calls
@@ -638,9 +644,54 @@ def test_review_kind_and_receipt_scope(tmp_path, monkeypatch):
     cwd = tmp_path / "project"
     assert feedback.select_need("auto", "specific issue", Path("plan.md"), []) == "plan"
     assert feedback.select_need("auto", "specification", Path("plan.md"), []) == "spec"
+    for example in ("spec_v2.md", "specDraft.md", "specification.md"):
+        assert feedback.select_need("auto", "", Path(example), []) == "spec"
     key = "req-" + "f" * 32
     path = tmp_path / "outside" / key / "workflow-receipt.json"
     with pytest.raises(ValueError, match="outside"):
         feedback._verify(
             {"decision_id": key, "receipt_ref": str(path)}, cwd, "rev", "plan", "task"
         )
+
+
+@pytest.mark.parametrize(
+    "variable", ["AUTOWORK_LOG_DIR", "XDG_STATE_HOME", "LOCALAPPDATA"]
+)
+def test_verified_external_receipt_roots(tmp_path, monkeypatch, variable):
+    for name in ("AUTOWORK_LOG_DIR", "XDG_STATE_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(name, raising=False)
+    base = tmp_path / "logs"
+    monkeypatch.setenv(variable, str(base))
+    logs = base if variable == "AUTOWORK_LOG_DIR" else base / "lugos" / "autowork"
+    stub_autowork(monkeypatch, "success", log_dir=logs)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    subject = cwd / "plan.md"
+    subject.write_text("plan", encoding="utf8")
+    target = cwd / "example.py"
+    target.write_text("sample", encoding="utf8")
+    result = feedback.consult("implementation", "assess", cwd, subject, [target], 5)
+    assert result["status"] == "completed"
+
+
+def test_result_during_delivery_keeps_late_evidence_and_register(
+    session, monkeypatch, tmp_path
+):
+    _, run = session
+
+    def deliver(*args):
+        home = tmp_path / "state"
+        (case,) = unblock.store.listing(home, "cases")["items"]
+        unblock.store.annotate(
+            home, case["case_id"], "result", "Inspected the export", "completed"
+        )
+        return {"status": "resumed", "turn_completed": True}
+
+    monkeypatch.setattr(unblock, "_deliver", deliver)
+    row = run("Please test the export", "--session-id", THREAD)
+    assert row["reconciled"] and row["outcome"] == "completed"
+    (saved,) = run("--list", "overrides")["items"]
+    assert saved["delivery"]["status"] == "resumed"
+    assert [event["event"] for event in saved["history"]] == ["result", "late-delivery"]
+    assert saved["history"][-1]["delivery"]["instruction_sha256"]
+    assert run("Please test the export", "--session-id", THREAD)["duplicate"]

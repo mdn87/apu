@@ -28,11 +28,10 @@ def select_need(mode: str, text: str, subject: Path | None, targets: list[Path])
     if targets:
         return "implementation"
     if subject:
+        name = re.sub(r"(?<=[a-z])(?=[A-Z])|_", " ", subject.name)
         return (
             "spec"
-            if re.search(
-                r"\bspec(?:ification)?s?\b", subject.name + " " + text, re.IGNORECASE
-            )
+            if re.search(r"\bspec(?:ification)?s?\b", name + " " + text, re.IGNORECASE)
             else "plan"
         )
     if re.search(
